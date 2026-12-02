@@ -929,9 +929,17 @@ func (u unfollowedInclude) appliesTo(family osFamily) bool {
 // some OS, Conn3x's or not. Otherwise an include it doesn't follow could
 // supply the value.
 func (r *role) gapTrusted(src string) bool {
+	return len(r.unfollowedLoaders(src)) == 0
+}
+
+// unfollowedLoaders lists, as file:line in task order, each include_vars
+// the converter doesn't follow that could load a vars file setting src that
+// no followed include could load: the includes that make gapTrusted false.
+func (r *role) unfollowedLoaders(src string) []string {
 	if r.varsComplete {
-		return true // nothing the converter doesn't follow loads a file
+		return nil // nothing the converter doesn't follow loads a file
 	}
+	var files []string
 	for _, file := range r.varFiles[src] {
 		covered := false
 		for _, inc := range r.varsIncludes {
@@ -939,11 +947,20 @@ func (r *role) gapTrusted(src string) bool {
 				covered = covered || templateMatches(t, file)
 			}
 		}
-		if ta, _ := r.mayLoad(file); !covered && ta != nil {
-			return false
+		if !covered {
+			files = append(files, file)
 		}
 	}
-	return true
+	var out []string
+	for i, u := range r.unfollowedVars {
+		for _, file := range files {
+			if loads, _ := includeMayLoad(u, file); loads {
+				out = append(out, r.unfollowedAt[i].at)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // unfollowedWhy says, after "which is set in", where name is set and which
@@ -967,58 +984,68 @@ func (r *role) unfollowedWhy(name string) string {
 // expression that isn't a host fact read as any text, the first such
 // expression given as free. A name it can't read could be any file.
 func (r *role) mayLoad(file string) (ta *taskAt, free string) {
-	for i, u := range r.unfollowedVars {
-		t := mapping(u.node)
-		arg := firstNode(t["include_vars"], t["ansible.builtin.include_vars"])
-		if arg.Kind == yaml.MappingNode && len(arg.Content) == 2 && arg.Content[0].Value == "file" {
-			arg = arg.Content[1]
-		}
-		names := []*yaml.Node{arg}
-		if m := bareRef.FindStringSubmatch(arg.Value); m != nil && m[1] == "item" {
-			names = nil
-			ff := t["with_first_found"]
-			entries := seq(ff)
-			if ff == nil || ff.Kind != yaml.SequenceNode {
-				entries = []*yaml.Node{ff}
-			}
-			for _, e := range entries {
-				if e != nil && e.Kind == yaml.MappingNode && mapping(e)["paths"] == nil {
-					e = mapping(e)["files"]
-				}
-				if e != nil && e.Kind == yaml.SequenceNode {
-					names = append(names, e.Content...)
-				} else {
-					names = append(names, e)
-				}
-			}
-		}
-		for _, name := range names {
-			if name == nil || name.Kind != yaml.ScalarNode {
-				return &r.unfollowedVars[i], ""
-			}
-			var b strings.Builder
-			b.WriteString("^")
-			v, rest, free := strings.TrimPrefix(name.Value, "vars/"), 0, ""
-			for _, loc := range jinjaExpr.FindAllStringSubmatchIndex(v, -1) {
-				b.WriteString(regexp.QuoteMeta(v[rest:loc[0]]))
-				rest = loc[1]
-				segs, ok := nameTemplate(v[loc[0]:loc[1]])
-				if ok && len(segs) == 3 && segs[1].fact != "" {
-					b.WriteString(factPattern[segs[1].fact])
-				} else {
-					b.WriteString(".*")
-					if !ok && free == "" {
-						free = v[loc[2]:loc[3]]
-					}
-				}
-			}
-			b.WriteString(regexp.QuoteMeta(v[rest:]) + "$")
-			if re, err := regexp.Compile(b.String()); err != nil || re.MatchString(strings.TrimPrefix(file, "vars/")) {
-				return &r.unfollowedVars[i], free
-			}
+	for i := range r.unfollowedVars {
+		if loads, free := includeMayLoad(r.unfollowedVars[i], file); loads {
+			return &r.unfollowedVars[i], free
 		}
 	}
 	return nil, ""
+}
+
+// includeMayLoad reports whether the include_vars u could load file, as
+// mayLoad reads it, and the first Jinja expression in the matching name
+// that isn't a host fact.
+func includeMayLoad(u taskAt, file string) (bool, string) {
+	t := mapping(u.node)
+	arg := firstNode(t["include_vars"], t["ansible.builtin.include_vars"])
+	if arg.Kind == yaml.MappingNode && len(arg.Content) == 2 && arg.Content[0].Value == "file" {
+		arg = arg.Content[1]
+	}
+	names := []*yaml.Node{arg}
+	if m := bareRef.FindStringSubmatch(arg.Value); m != nil && m[1] == "item" {
+		names = nil
+		ff := t["with_first_found"]
+		entries := seq(ff)
+		if ff == nil || ff.Kind != yaml.SequenceNode {
+			entries = []*yaml.Node{ff}
+		}
+		for _, e := range entries {
+			if e != nil && e.Kind == yaml.MappingNode && mapping(e)["paths"] == nil {
+				e = mapping(e)["files"]
+			}
+			if e != nil && e.Kind == yaml.SequenceNode {
+				names = append(names, e.Content...)
+			} else {
+				names = append(names, e)
+			}
+		}
+	}
+	for _, name := range names {
+		if name == nil || name.Kind != yaml.ScalarNode {
+			return true, ""
+		}
+		var b strings.Builder
+		b.WriteString("^")
+		v, rest, free := strings.TrimPrefix(name.Value, "vars/"), 0, ""
+		for _, loc := range jinjaExpr.FindAllStringSubmatchIndex(v, -1) {
+			b.WriteString(regexp.QuoteMeta(v[rest:loc[0]]))
+			rest = loc[1]
+			segs, ok := nameTemplate(v[loc[0]:loc[1]])
+			if ok && len(segs) == 3 && segs[1].fact != "" {
+				b.WriteString(factPattern[segs[1].fact])
+			} else {
+				b.WriteString(".*")
+				if !ok && free == "" {
+					free = v[loc[2]:loc[3]]
+				}
+			}
+		}
+		b.WriteString(regexp.QuoteMeta(v[rest:]) + "$")
+		if re, err := regexp.Compile(b.String()); err != nil || re.MatchString(strings.TrimPrefix(file, "vars/")) {
+			return true, free
+		}
+	}
+	return false, ""
 }
 
 // factPattern is what each fact can put in a file name. os_family takes

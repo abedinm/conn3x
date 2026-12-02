@@ -1774,11 +1774,13 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 					gapNames = appendNew(gapNames, n)
 					continue entries
 				}
-				if tmplOnly[n] && !c.role.gapTrusted(src) {
+				if tmplOnly[n] {
 					// An include_vars the converter doesn't follow, such as
 					// one with a when on a registered result, could set it.
-					reason = fmt.Sprintf("renders a template that reads %q, which an include_vars the converter doesn't follow can also set, so its value isn't known until the play runs", n)
-					break
+					if includes := c.role.unfollowedLoaders(src); len(includes) > 0 {
+						reason = fmt.Sprintf("renders a template that reads %q, which an include_vars the converter doesn't follow (%s) can also set, so its value isn't known until the play runs", n, joinAnd(includes))
+						break
+					}
 				}
 				if !tmplOnly[n] {
 					includes := c.role.unfollowedValueChanges(node, f, src, v)

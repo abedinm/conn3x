@@ -187,3 +187,35 @@ func TestHandlerChecksIncludesAfterNotifyingTask(t *testing.T) {
 	}
 	t.Errorf("review %+v, want handler refused for the later include_vars", res.Review)
 }
+
+// A template that reads a per-family value stays for review when an
+// include_vars the converter doesn't follow could set it, and the reason
+// names that include with its file and line, as a task argument's does.
+func TestFamilyTemplateUnfollowedIncludeNamesInclude(t *testing.T) {
+	files := map[string]string{
+		"defaults/main.yml":     "",
+		"vars/main.yml":         "",
+		"vars/Debian.yml":       "web_port: \"80\"\n",
+		"vars/RedHat.yml":       "web_port: \"8080\"\n",
+		"vars/custom.yml":       "web_port: \"81\"\n",
+		"templates/web.conf.j2": "Listen {{ web_port }}\n",
+		"tasks/main.yml": "- name: Load OS vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n" +
+			"- name: Load site vars\n  include_vars: \"{{ site }}.yml\"\n" +
+			"- name: Configure\n  template: {src: web.conf.j2, dest: /etc/web.conf, mode: \"0644\"}\n",
+	}
+	res, err := ConvertRole(writeRole(t, files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range res.Review {
+		if r.Task != "Configure" {
+			continue
+		}
+		const want = `renders a template that reads "web_port", which an include_vars the converter doesn't follow (tasks/main.yml:3) can also set, so its value isn't known until the play runs`
+		if !strings.Contains(r.Reason, want) {
+			t.Errorf("Configure reason %q, want it to contain %q", r.Reason, want)
+		}
+		return
+	}
+	t.Errorf("review %+v, want Configure refused for the include_vars at tasks/main.yml:3", res.Review)
+}
